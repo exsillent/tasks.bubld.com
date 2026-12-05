@@ -53,9 +53,9 @@ async function makeTask(createdBy: User, assignee: User | null, extra: Record<st
   });
 }
 
-/** Every [recipients, subject, body] the code tried to send, in order. */
-function sent(): Array<{ to: string[]; subject: string; body: string }> {
-  return notifyByEmail.mock.calls.map(([to, subject, body]) => ({ to, subject, body }));
+/** Every [recipients, subject, body, bcc] the code tried to send, in order. */
+function sent(): Array<{ to: string[]; subject: string; body: string; bcc: string[] }> {
+  return notifyByEmail.mock.calls.map(([to, subject, body, bcc]) => ({ to, subject, body, bcc: bcc ?? [] }));
 }
 function recipientsOf(subjectStart: string): string[] {
   return sent()
@@ -205,6 +205,55 @@ describe("email notifications (standard on every task)", () => {
     expect(email.to.sort()).toEqual(["roland@example.com", "tech@example.com"]);
     expect(email.subject).toBe(`Deleted: #${task.number} Fix the thing`);
     expect(email.body).not.toContain("/tasks/");
+  });
+
+  describe("admin copies (BCC on every email sent)", () => {
+    it("an admin gets a hidden copy of emails caused by someone else", async () => {
+      const task = await makeTask(roland, techaliance);
+      await loginAs(roland);
+      await setPipeline(task.id, "IN_PROGRESS");
+      const [email] = sent();
+      expect(email.to).toEqual(["tech@example.com"]);
+      expect(email.bcc).toEqual(["yasir@example.com"]);
+    });
+
+    it("...and of emails caused by the admin's own change", async () => {
+      const task = await makeTask(roland, techaliance);
+      await loginAs(yasir);
+      await addComment(task.id, form({ body: "Design attached." }));
+      const [email] = sent();
+      expect(email.to.sort()).toEqual(["roland@example.com", "tech@example.com"]);
+      expect(email.bcc).toEqual(["yasir@example.com"]);
+    });
+
+    it("every email of a reassignment and of a bulk change carries the copy", async () => {
+      const task = await makeTask(roland, techaliance);
+      await loginAs(yasir);
+      await assignTask(task.id, homi.id);
+      expect(sent().length).toBe(2); // "assigned to you" + "Reassigned"
+      expect(sent().every((e) => e.bcc.includes("yasir@example.com"))).toBe(true);
+
+      notifyByEmail.mockReset();
+      await makeTask(roland, techaliance, { pipeline: "DEPLOYED" });
+      await archiveAllDeployed();
+      expect(sent().length).toBeGreaterThan(0);
+      expect(sent().every((e) => e.bcc.includes("yasir@example.com"))).toBe(true);
+    });
+
+    it("no copies when the admin's Email switch is off, or for non-admins", async () => {
+      await prisma.user.update({ where: { id: yasir.id }, data: { emailNotificationsEnabled: false } });
+      const task = await makeTask(roland, techaliance);
+      await loginAs(roland);
+      await setPipeline(task.id, "IN_PROGRESS");
+      expect(sent()[0].bcc).toEqual([]);
+    });
+
+    it("no email to anyone means no copy either", async () => {
+      const task = await makeTask(yasir, yasir);
+      await loginAs(yasir);
+      await setPipeline(task.id, "IN_PROGRESS");
+      expect(sent()).toEqual([]);
+    });
   });
 
   it("bulk archive sends each person ONE email listing their tasks", async () => {

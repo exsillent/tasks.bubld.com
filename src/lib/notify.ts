@@ -20,15 +20,20 @@ export async function notifyByEmail(
   toEmails: string[],
   subject: string,
   bodyText: string,
+  // Hidden copies (e.g. admins who get a copy of every notification).
+  // Only ever sent alongside a real email -- no To recipients means no
+  // email at all, copies included -- and never to someone already in To.
+  bccEmails: string[] = [],
 ): Promise<void> {
   const recipients = [...new Set(toEmails.filter(Boolean))];
   if (recipients.length === 0) return;
+  const bcc = [...new Set(bccEmails.filter(Boolean))].filter((e) => !recipients.includes(e));
 
   if (!process.env.SES_FROM_EMAIL) {
     // Local dev / not-yet-configured environments: log instead of sending,
     // so the rest of the app is fully testable without AWS credentials.
     console.log(
-      `[notify:dev-noop] to=${recipients.join(",")} subject="${subject}"\n${bodyText}`,
+      `[notify:dev-noop] to=${recipients.join(",")} bcc=${bcc.join(",")} subject="${subject}"\n${bodyText}`,
     );
     return;
   }
@@ -37,7 +42,7 @@ export async function notifyByEmail(
     await getClient().send(
       new SendEmailCommand({
         Source: FROM_EMAIL,
-        Destination: { ToAddresses: recipients },
+        Destination: { ToAddresses: recipients, ...(bcc.length > 0 ? { BccAddresses: bcc } : {}) },
         Message: {
           Subject: { Data: subject, Charset: "UTF-8" },
           Body: { Text: { Data: bodyText, Charset: "UTF-8" } },

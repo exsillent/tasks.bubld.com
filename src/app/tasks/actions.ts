@@ -64,7 +64,27 @@ async function externalAppAreaId(): Promise<string> {
 //     emailing its assignee would leak it.
 // Private notes and Yasir-only fields (commits, auto-review) never appear
 // in any email body; callers only ever pass public text.
+//
+// Admin copies: every ADMIN with their Email switch on (and active) gets a
+// hidden copy (BCC) of every notification that actually goes out --
+// including ones caused by their own change, so they see exactly what the
+// other party received. No email sent = no copy; never a duplicate when
+// the admin is already a recipient (notifyByEmail drops those).
 // ---------------------------------------------------------------------------
+
+async function adminCopyEmails(): Promise<string[]> {
+  const admins = await prisma.user.findMany({
+    where: { role: "ADMIN", isActive: true, emailNotificationsEnabled: true },
+    select: { email: true },
+  });
+  return admins.map((a) => a.email);
+}
+
+/** The one way this file sends email -- always with the admin copies. */
+async function sendTaskEmail(to: string[], subject: string, bodyText: string): Promise<void> {
+  if (to.length === 0) return;
+  await notifyByEmail(to, subject, bodyText, await adminCopyEmails());
+}
 
 type NotifyTask = {
   id: string;
@@ -112,7 +132,7 @@ async function notifyParties(
   const recipients = await partyEmails(task, actorId, opts.extraUserIds);
   if (recipients.length === 0) return;
   const link = opts.link === false ? "" : `\n\n${APP_URL}/tasks/${task.id}`;
-  await notifyByEmail(recipients, subject, `${bodyText}${link}`);
+  await sendTaskEmail(recipients, subject, `${bodyText}${link}`);
 }
 
 /**
@@ -136,7 +156,7 @@ async function notifyPartiesBulk(
   }
   for (const [email, list] of perRecipient) {
     const lines = list.map((t) => `#${t.number} ${t.title}\n${APP_URL}/tasks/${t.id}`);
-    await notifyByEmail([email], subject, `${intro}\n\n${lines.join("\n\n")}`);
+    await sendTaskEmail([email], subject, `${intro}\n\n${lines.join("\n\n")}`);
   }
 }
 
@@ -568,7 +588,7 @@ export async function assignTask(taskId: string, assigneeId: string | null): Pro
     // New assignee: their own "assigned to you" email.
     const toAssignee = await eligibleEmails([assigneeId], session.sub, task.isDraft);
     if (toAssignee.length > 0) {
-      await notifyByEmail(
+      await sendTaskEmail(
         toAssignee,
         `Task assigned to you: ${task.title}`,
         `${session.name} assigned you a task: "${task.title}"${link}`,
@@ -582,7 +602,7 @@ export async function assignTask(taskId: string, assigneeId: string | null): Pro
       task.isDraft,
     );
     if (toOthers.length > 0) {
-      await notifyByEmail(
+      await sendTaskEmail(
         toOthers,
         `Reassigned: ${task.title}`,
         `${session.name} ${newAssignee ? `assigned "${task.title}" to ${newAssignee.name}` : `unassigned "${task.title}"`}.${link}`,
