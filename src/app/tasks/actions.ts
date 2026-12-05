@@ -8,7 +8,7 @@ import { getVisibleTask, seesOnlyOwnTasks } from "@/lib/tasks";
 import { notifyByEmail } from "@/lib/notify";
 import { createUploadUrl, verifyUploadedObject } from "@/lib/storage";
 import { logActivity } from "@/lib/activity";
-import { PIPELINE_LABELS } from "@/lib/labels";
+import { PIPELINE_LABELS, PRIORITY_LABELS, TYPE_LABELS } from "@/lib/labels";
 import type { Priority, TaskType, Pipeline, Prisma } from "@prisma/client";
 
 const APP_URL = process.env.APP_URL ?? "http://localhost:3000";
@@ -51,30 +51,97 @@ async function externalAppAreaId(): Promise<string> {
   return area.id;
 }
 
-async function notifyTaskEvent(
-  taskId: string,
-  excludeUserId: string,
+// ---------------------------------------------------------------------------
+// Email notifications -- standard on every task (2026-12-05).
+//
+// Every change to a task emails both parties to it -- its creator and its
+// assignee -- plus anyone else directly affected (e.g. the previous assignee
+// when it's reassigned). Never emailed:
+//   - the person who made the change (they already know),
+//   - anyone whose "Email" switch is off in the admin panel, or who is
+//     deactivated,
+//   - anyone at all about a draft -- only its creator can see a draft, so
+//     emailing its assignee would leak it.
+// Private notes and Yasir-only fields (commits, auto-review) never appear
+// in any email body; callers only ever pass public text.
+// ---------------------------------------------------------------------------
+
+type NotifyTask = {
+  id: string;
+  number: number;
+  title: string;
+  isDraft: boolean;
+  createdById: string;
+  assigneeId: string | null;
+};
+
+/** Emails of the given users that may receive this event, per the rules above. */
+async function eligibleEmails(
+  userIds: Array<string | null | undefined>,
+  actorId: string,
+  isDraft: boolean,
+): Promise<string[]> {
+  if (isDraft) return [];
+  const ids = userIds.filter(
+    (id): id is string => typeof id === "string" && id !== actorId,
+  );
+  if (ids.length === 0) return [];
+  const users = await prisma.user.findMany({
+    where: { id: { in: [...new Set(ids)] }, isActive: true, emailNotificationsEnabled: true },
+    select: { email: true },
+  });
+  return users.map((u) => u.email);
+}
+
+/** The task's creator + assignee (+ any extra affected users), eligible only. */
+async function partyEmails(
+  task: NotifyTask,
+  actorId: string,
+  extraUserIds: Array<string | null | undefined> = [],
+): Promise<string[]> {
+  return eligibleEmails([task.createdById, task.assigneeId, ...extraUserIds], actorId, task.isDraft);
+}
+
+async function notifyParties(
+  task: NotifyTask,
+  actorId: string,
   subject: string,
   bodyText: string,
-) {
-  const task = await prisma.task.findUnique({
-    where: { id: taskId },
-    include: { createdBy: true, assignee: true },
-  });
-  if (!task) return;
+  opts: { extraUserIds?: Array<string | null | undefined>; link?: boolean } = {},
+): Promise<void> {
+  const recipients = await partyEmails(task, actorId, opts.extraUserIds);
+  if (recipients.length === 0) return;
+  const link = opts.link === false ? "" : `\n\n${APP_URL}/tasks/${task.id}`;
+  await notifyByEmail(recipients, subject, `${bodyText}${link}`);
+}
 
-  const recipients = [task.createdBy, task.assignee]
-    .filter(
-      (u): u is NonNullable<typeof u> =>
-        u !== null && u.id !== excludeUserId && u.emailNotificationsEnabled,
-    )
-    .map((u) => u.email);
+/**
+ * Bulk changes (shipping a build, archiving everything deployed) send each
+ * person ONE email listing their affected tasks, instead of one email per
+ * task -- the same rules as notifyParties decide who is on each task.
+ */
+async function notifyPartiesBulk(
+  tasks: NotifyTask[],
+  actorId: string,
+  subject: string,
+  intro: string,
+): Promise<void> {
+  const perRecipient = new Map<string, NotifyTask[]>();
+  for (const t of tasks) {
+    for (const email of await partyEmails(t, actorId)) {
+      const list = perRecipient.get(email) ?? [];
+      list.push(t);
+      perRecipient.set(email, list);
+    }
+  }
+  for (const [email, list] of perRecipient) {
+    const lines = list.map((t) => `#${t.number} ${t.title}\n${APP_URL}/tasks/${t.id}`);
+    await notifyByEmail([email], subject, `${intro}\n\n${lines.join("\n\n")}`);
+  }
+}
 
-  await notifyByEmail(
-    recipients,
-    subject,
-    `${bodyText}\n\n${APP_URL}/tasks/${taskId}`,
-  );
+function formatDueDate(iso: string | null): string {
+  return iso ? iso.slice(0, 10) : "none";
 }
 
 // ---------------------------------------------------------------------------
@@ -178,16 +245,13 @@ export async function createTask(
     return created;
   });
 
-  if (assigneeId && assigneeId !== session.sub && !isDraft) {
-    const assignee = await prisma.user.findUnique({ where: { id: assigneeId } });
-    if (assignee && assignee.emailNotificationsEnabled) {
-      await notifyByEmail(
-        [assignee.email],
-        `New task assigned: ${title}`,
-        `${session.name} assigned you a task: "${title}"\n\n${APP_URL}/tasks/${task.id}`,
-      );
-    }
-  }
+  // The creator is the actor here, so this only ever reaches the assignee.
+  await notifyParties(
+    task,
+    session.sub,
+    `New task assigned: ${title}`,
+    `${session.name} assigned you a task: "${title}"`,
+  );
 
   revalidatePath("/");
   redirect(`/tasks/${task.id}`);
@@ -286,6 +350,35 @@ export async function updateTaskFields(taskId: string, formData: FormData): Prom
     }
   });
 
+  if (fieldChanges.length > 0) {
+    // Human-readable, one line per changed field. The description itself is
+    // not repeated (it can be long) -- the link goes to the full text.
+    const lines = fieldChanges.map((c) => {
+      switch (c.field) {
+        case "title":
+          return `Title: "${c.oldValue}" -> "${c.newValue}"`;
+        case "description":
+          return "Description was changed.";
+        case "appAreaId":
+          return `App area: ${task.appArea.name} -> ${appArea.name}`;
+        case "priority":
+          return `Priority: ${PRIORITY_LABELS[task.priority]} -> ${PRIORITY_LABELS[priority]}`;
+        case "type":
+          return `Type: ${TYPE_LABELS[task.type]} -> ${TYPE_LABELS[type]}`;
+        case "dueDate":
+          return `Due date: ${formatDueDate(c.oldValue)} -> ${formatDueDate(c.newValue)}`;
+        default:
+          return `${c.field} changed.`;
+      }
+    });
+    await notifyParties(
+      { ...task, title },
+      session.sub,
+      `Updated: ${title}`,
+      `${session.name} updated "${title}":\n\n${lines.join("\n")}`,
+    );
+  }
+
   revalidatePath(`/tasks/${taskId}`);
   revalidatePath("/");
 }
@@ -328,6 +421,23 @@ export async function updateTaskQuote(taskId: string, formData: FormData): Promi
     });
   });
 
+  const hours = (h: number | null) => (h != null ? `${h} hrs` : "none");
+  const quoteLines: string[] = [];
+  if (task.quotedHours !== quotedHours) {
+    quoteLines.push(`Quoted hours: ${hours(task.quotedHours)} -> ${hours(quotedHours)}`);
+  }
+  if (task.approvedBy !== approvedBy) {
+    quoteLines.push(`Budget approved by: ${task.approvedBy ?? "none"} -> ${approvedBy ?? "none"}`);
+  }
+  if (quoteLines.length > 0) {
+    await notifyParties(
+      task,
+      session.sub,
+      `Quote updated: ${task.title}`,
+      `${session.name} updated the quote on "${task.title}":\n\n${quoteLines.join("\n")}`,
+    );
+  }
+
   revalidatePath(`/tasks/${taskId}`);
   revalidatePath("/");
 }
@@ -361,6 +471,15 @@ export async function toggleNextBuild(taskId: string, include: boolean): Promise
     });
   });
 
+  await notifyParties(
+    task,
+    session.sub,
+    include ? `Added to the next build: ${task.title}` : `Removed from the next build: ${task.title}`,
+    include
+      ? `${session.name} added "${task.title}" to the next build.`
+      : `${session.name} removed "${task.title}" from the next build.`,
+  );
+
   revalidatePath(`/tasks/${taskId}`);
   revalidatePath("/");
 }
@@ -376,9 +495,10 @@ export async function shipCurrentBuild(): Promise<void> {
   if (!open) throw new Error("There's no open build to ship.");
   const tasks = await prisma.task.findMany({
     where: { buildId: open.id },
-    select: { id: true, number: true, title: true, createdById: true, assigneeId: true, pipeline: true },
+    select: { id: true, number: true, title: true, isDraft: true, createdById: true, assigneeId: true, pipeline: true },
   });
   if (tasks.length === 0) throw new Error("The next build has no tasks in it yet.");
+  const shippedToDeploy = tasks.filter((t) => t.pipeline !== "DEPLOYED");
 
   await prisma.$transaction(async (tx) => {
     await tx.build.update({ where: { id: open.id }, data: { shippedAt: new Date() } });
@@ -404,6 +524,12 @@ export async function shipCurrentBuild(): Promise<void> {
       }
     }
   });
+  await notifyPartiesBulk(
+    shippedToDeploy,
+    session.sub,
+    `Build ${open.number} shipped`,
+    `${session.name} shipped build ${open.number}. These tasks are now deployed:`,
+  );
   revalidatePath("/");
 }
 
@@ -437,12 +563,29 @@ export async function assignTask(taskId: string, assigneeId: string | null): Pro
     });
   });
 
-  if (assigneeId && !task.isDraft) {
-    if (newAssignee && newAssignee.emailNotificationsEnabled) {
+  if (assigneeId !== task.assigneeId) {
+    const link = `\n\n${APP_URL}/tasks/${taskId}`;
+    // New assignee: their own "assigned to you" email.
+    const toAssignee = await eligibleEmails([assigneeId], session.sub, task.isDraft);
+    if (toAssignee.length > 0) {
       await notifyByEmail(
-        [newAssignee.email],
+        toAssignee,
         `Task assigned to you: ${task.title}`,
-        `${session.name} assigned you a task: "${task.title}"\n\n${APP_URL}/tasks/${taskId}`,
+        `${session.name} assigned you a task: "${task.title}"${link}`,
+      );
+    }
+    // Creator and previous assignee: who it moved to. The new assignee is
+    // left out by id (they already got the email above).
+    const toOthers = await eligibleEmails(
+      [task.createdById, task.assigneeId].filter((id) => id !== assigneeId),
+      session.sub,
+      task.isDraft,
+    );
+    if (toOthers.length > 0) {
+      await notifyByEmail(
+        toOthers,
+        `Reassigned: ${task.title}`,
+        `${session.name} ${newAssignee ? `assigned "${task.title}" to ${newAssignee.name}` : `unassigned "${task.title}"`}.${link}`,
       );
     }
   }
@@ -542,9 +685,22 @@ async function commitPipeline(
     });
   });
 
-  if (change.notify && !task.isDraft) {
-    await notifyTaskEvent(task.id, session.sub, change.notify.subject, change.notify.body);
-  }
+  // Every pipeline/archive change emails both parties. Named transitions
+  // pass their own wording; plain moves fall back to the system comment.
+  const notify = change.notify ?? {
+    subject: `Updated: ${task.title}`,
+    body: change.systemComment ?? `${session.name} updated "${task.title}".`,
+  };
+  const newAssigneeId = change.assigneeId !== undefined ? change.assigneeId : task.assigneeId;
+  await notifyParties(
+    { ...task, assigneeId: newAssigneeId },
+    session.sub,
+    notify.subject,
+    notify.body,
+    // A reassignment (approve hands it back to Yasir) also tells whoever
+    // had it before.
+    { extraUserIds: newAssigneeId !== task.assigneeId ? [task.assigneeId] : [] },
+  );
 
   revalidatePath(`/tasks/${task.id}`);
   revalidatePath("/");
@@ -563,6 +719,10 @@ export async function setPipeline(taskId: string, pipeline: Pipeline): Promise<v
     // describes a task currently sitting with a developer.
     changesRequested: pipeline === "IN_PROGRESS" ? task.changesRequested : false,
     systemComment: `${session.name} moved this to ${PIPELINE_LABELS[pipeline]}.`,
+    notify: {
+      subject: `Moved to ${PIPELINE_LABELS[pipeline]}: ${task.title}`,
+      body: `${session.name} moved "${task.title}" from ${PIPELINE_LABELS[task.pipeline]} to ${PIPELINE_LABELS[pipeline]}.`,
+    },
   });
 }
 
@@ -575,6 +735,10 @@ export async function startTask(taskId: string): Promise<void> {
     pipeline: "IN_PROGRESS",
     action: "moved",
     systemComment: `${session.name} started this.`,
+    notify: {
+      subject: `Started: ${task.title}`,
+      body: `${session.name} started work on "${task.title}".`,
+    },
   });
 }
 
@@ -679,6 +843,10 @@ export async function archiveTask(taskId: string): Promise<void> {
     archived: true,
     action: "archived",
     systemComment: `${session.name} archived this.`,
+    notify: {
+      subject: `Archived: ${task.title}`,
+      body: `${session.name} archived "${task.title}".`,
+    },
   });
 }
 
@@ -691,6 +859,10 @@ export async function unarchiveTask(taskId: string): Promise<void> {
     archived: false,
     action: "unarchived",
     systemComment: `${session.name} brought this back from the archive.`,
+    notify: {
+      subject: `Back from the archive: ${task.title}`,
+      body: `${session.name} brought "${task.title}" back from the archive.`,
+    },
   });
 }
 
@@ -703,7 +875,7 @@ export async function archiveAllDeployed(): Promise<number> {
   const session = await requireRole("ADMIN");
   const deployed = await prisma.task.findMany({
     where: { pipeline: "DEPLOYED", archived: false, isDraft: false },
-    select: { id: true, number: true, title: true, createdById: true, assigneeId: true },
+    select: { id: true, number: true, title: true, isDraft: true, createdById: true, assigneeId: true },
   });
   if (deployed.length === 0) return 0;
 
@@ -725,6 +897,13 @@ export async function archiveAllDeployed(): Promise<number> {
       });
     }
   });
+
+  await notifyPartiesBulk(
+    deployed,
+    session.sub,
+    "Deployed tasks archived",
+    `${session.name} archived these deployed tasks:`,
+  );
 
   revalidatePath("/");
   return deployed.length;
@@ -758,6 +937,16 @@ export async function deleteTask(taskId: string): Promise<void> {
     await tx.task.delete({ where: { id: taskId } });
   });
 
+  // No link -- the task no longer exists. Uses the task loaded before the
+  // delete, so the creator/assignee are still known.
+  await notifyParties(
+    task,
+    session.sub,
+    `Deleted: #${task.number} ${task.title}`,
+    `${session.name} deleted task #${task.number} "${task.title}".`,
+    { link: false },
+  );
+
   revalidatePath("/");
 }
 
@@ -783,6 +972,14 @@ export async function publishTask(taskId: string): Promise<void> {
       taskAssigneeId: task.assigneeId,
     });
   });
+  // Publishing is the moment a draft becomes visible -- to its assignee
+  // it's the same as a brand-new task landing on them.
+  await notifyParties(
+    { ...task, isDraft: false },
+    session.sub,
+    `New task assigned: ${task.title}`,
+    `${session.name} assigned you a task: "${task.title}"`,
+  );
   revalidatePath(`/tasks/${taskId}`);
   revalidatePath("/");
 }
@@ -841,11 +1038,15 @@ export async function addComment(taskId: string, formData: FormData): Promise<vo
   // Private notes are Yasir's own -- never trigger a notification to
   // anyone else, since the whole point is no one else sees them.
   if (!isPrivate) {
-    await notifyTaskEvent(
-      taskId,
+    const images =
+      pendingAttachments.length > 0
+        ? `\n\n(${pendingAttachments.length} image${pendingAttachments.length === 1 ? "" : "s"} attached -- open the task to see ${pendingAttachments.length === 1 ? "it" : "them"}.)`
+        : "";
+    await notifyParties(
+      task,
       session.sub,
       `New comment on: ${task.title}`,
-      `${session.name} commented on "${task.title}":\n\n${body}`,
+      `${session.name} commented on "${task.title}":\n\n${body}${images}`,
     );
   }
 
