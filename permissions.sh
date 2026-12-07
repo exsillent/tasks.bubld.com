@@ -1,2 +1,2 @@
 #!/bin/bash
-chown -R tasksapp:tasksapp /home/tasksapp/public_html
+chown -R tasksapp:tasksapp /home/tasksapp/incoming

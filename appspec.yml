@@ -2,9 +2,9 @@ version: 0.0
 os: linux
 files:
   - source: /
-    destination: /home/tasksapp/public_html/
+    destination: /home/tasksapp/incoming/
 permissions:
-  - object: /home/tasksapp/public_html/
+  - object: /home/tasksapp/incoming/
     owner: tasksapp
     group: tasksapp
     type:

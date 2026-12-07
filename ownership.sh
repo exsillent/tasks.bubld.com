@@ -5,7 +5,8 @@
 # exists at the destination. Clearing it here, before Install copies the
 # new revision in, means there's never anything to conflict with.
 #
-# Only public_html is touched -- the SQLite database lives at a sibling
-# path (/home/tasksapp/data/tasks.db), outside this directory entirely,
-# specifically so it survives every deploy untouched.
-rm -rf /home/tasksapp/public_html/*
+# Only the incoming folder is cleared -- the live site runs from
+# /home/tasksapp/releases/ (via the public_html symlink) and the SQLite
+# database lives in /home/tasksapp/data/, so neither is touched (task #339).
+rm -rf /home/tasksapp/incoming
+mkdir -p /home/tasksapp/incoming
