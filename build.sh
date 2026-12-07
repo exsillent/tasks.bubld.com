@@ -6,8 +6,12 @@ set -e
 # ----------------------------
 export NVM_DIR="/home/tasksapp/.nvm"
 [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
-nvm use 20 || nvm install 20
+nvm use 24 || nvm install 24
 export PATH="$(dirname $(which node)):$PATH"
+
+# pm2 is a global package, installed per Node version -- a Node version
+# this box hasn't run before won't have it yet.
+command -v pm2 >/dev/null 2>&1 || npm install -g pm2
 
 echo "Node version: $(node -v)"
 echo "NPM version: $(npm -v)"
@@ -80,6 +84,10 @@ npm run build
 # ----------------------------
 pm2 stop tasks-bubld-com || true
 pm2 delete tasks-bubld-com || true
+# The pm2 daemon runs apps on the Node it was started with, so restart it
+# to run the app on this build's Node. Safe: this user's daemon runs only
+# this app, which is already stopped.
+pm2 kill || true
 pm2 start ecosystem.config.js --update-env
 pm2 save
 
